@@ -34,7 +34,7 @@ def previous_own_indices(qmask, umask):
 def transition_margin(logits, labels, qmask, umask, arm, margin=MARGIN):
     """Return mean hinge on matched true transitions, and counts.
 
-    No previous-own label or stable anchor contributes to either loss.
+    Anchors without a previous own turn, stable anchors and padding do not contribute.
     No active anchors: graph-connected zero. No class weighting added.
     """
     if arm not in ARMS or margin < 0:
