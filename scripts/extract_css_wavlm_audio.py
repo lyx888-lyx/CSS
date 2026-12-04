@@ -1,0 +1,198 @@
+"""Extract frozen WavLM Base+ utterance features, aligned to CSS IDs.
+
+Only official train IDs are extracted by default. Test extraction requires a
+frozen full-training manifest and uses identical model/config/revision.
+No IEMOCAP fine-tuned encoder or label-conditioned feature computation.
+"""
+import argparse
+import hashlib
+import json
+import math
+import pickle
+from pathlib import Path
+
+import numpy as np
+
+MODEL_ID="microsoft/wavlm-base-plus"
+DIM=1536
+ROOT=Path("results/css_wavlm_audio")
+CSS=Path("data/iemocap_multimodal_features.pkl")
+EMART=Path("/code/EMART")
+LABELS=("hap","sad","neu","ang","exc","fru")
+
+
+def sha256(path):
+    h=hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for block in iter(lambda:f.read(1<<20),b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def write_json(path,data):
+    with Path(path).open("x",encoding="utf-8") as f:
+        json.dump(data,f,indent=2,ensure_ascii=False)
+        f.write("\n")
+
+
+def aligned_rows(css_path,emart_root,partition):
+    with css_path.open("rb") as f:
+        data=pickle.load(f,encoding="latin1")
+    if len(data)!=12:
+        raise ValueError("unexpected CSS feature pickle")
+    ids,_,labels,*_=data
+    keys=list(data[10 if partition=="train" else 11])
+    expected=(120,5810) if partition=="train" else (31,1623)
+    if len(keys)!=expected[0] or len(set(keys))!=len(keys):
+        raise ValueError("CSS dialogue coverage mismatch")
+    sessions={"Ses01","Ses02","Ses03","Ses04"} if partition=="train" else {"Ses05"}
+    css={}
+    for k in sorted(keys):
+        if str(k)[:5] not in sessions or len(ids[k])!=len(labels[k]):
+            raise ValueError("CSS partition or turn alignment mismatch")
+        for uid,y in zip(ids[k],labels[k]):
+            uid=str(uid)
+            if uid in css or not uid.startswith(str(k)+"_") or not 0<=int(y)<6:
+                raise ValueError(f"invalid CSS ID or label: {uid}")
+            css[uid]=LABELS[int(y)]
+    if len(css)!=expected[1]:
+        raise ValueError("CSS turn count mismatch")
+    split=read_json(emart_root/"train_split/train_split_iemocap/iemocap6_fold1.json")
+    rows={}
+    for name in (("train","dev") if partition=="train" else ("test",)):
+        for row in split[name]:
+            uid=str(row[0])
+            path=(emart_root/"inference"/row[3]).resolve()
+            if uid in rows or uid not in css or row[-1]!=css[uid]:
+                raise ValueError(f"EMART/CSS ID or label mismatch: {uid}")
+            if not path.is_file() or path.suffix.lower()!=".wav" or path.stem!=uid:
+                raise ValueError(f"missing or mismatched audio: {path}")
+            rows[uid]=path
+    if set(rows)!=set(css):
+        raise ValueError(f"ID coverage mismatch; missing {len(set(css)-set(rows))}")
+    return sorted(rows.items())
+
+
+def load_wave(path):
+    from scipy.io import wavfile
+    from scipy.signal import resample_poly
+    sr,x=wavfile.read(path)
+    if sr<=0 or x.ndim not in (1,2) or not x.size:
+        raise ValueError(f"invalid waveform: {path}")
+    if np.issubdtype(x.dtype,np.signedinteger):
+        x=x.astype(np.float32)/float(2**(8*x.dtype.itemsize-1))
+    elif x.dtype==np.uint8:
+        x=(x.astype(np.float32)-128.)/128.
+    elif np.issubdtype(x.dtype,np.floating):
+        x=x.astype(np.float32)
+    else:
+        raise ValueError(f"unsupported PCM type: {x.dtype}")
+    if x.ndim==2:
+        x=x.mean(axis=1)
+    if sr!=16000:
+        g=math.gcd(int(sr),16000)
+        x=resample_poly(x,16000//g,int(sr)//g).astype(np.float32)
+    if len(x)<400 or not np.isfinite(x).all():
+        raise ValueError(f"short/nonfinite waveform: {path}")
+    return x
+
+
+def encoder(revision,device):
+    import torch
+    import transformers
+    from huggingface_hub import snapshot_download
+    from transformers import Wav2Vec2FeatureExtractor,WavLMModel
+    snap=Path(snapshot_download(repo_id=MODEL_ID,revision=revision,
+                allow_patterns=["config.json","preprocessor_config.json","pytorch_model.bin"]))
+    extractor=Wav2Vec2FeatureExtractor.from_pretrained(str(snap),local_files_only=True)
+    model=WavLMModel.from_pretrained(str(snap),local_files_only=True).to(device).eval()
+    if model.config.hidden_size!=768:
+        raise ValueError("unexpected hidden size")
+    model.requires_grad_(False)
+    meta={"model_id":MODEL_ID,"revision":snap.name,"weights_sha256":sha256(snap/"pytorch_model.bin"),
+          "config_sha256":sha256(snap/"config.json"),
+          "processor_sha256":sha256(snap/"preprocessor_config.json"),
+          "torch":str(torch.__version__),"transformers":transformers.__version__,
+          "sample_rate":16000,"pool":"last_hidden_mean_std_population","dim":DIM}
+    return model,extractor,meta
+
+
+def extract(args,partition):
+    import torch
+    rows=aligned_rows(args.css,args.emart,partition)
+    root=args.output_dir
+    target=root/f"{partition}.npz"
+    metadata=root/f"{partition}_manifest.json"
+    if not args.smoke and (target.exists() or metadata.exists()):
+        raise FileExistsError(f"Refusing overwrite: {target}")
+    revision=args.revision
+    if partition=="test":
+        train=read_json(root/"train_manifest.json")
+        full=read_json(args.full_manifest)
+        if (full["official_test_scored"] is not False or
+                full["primary"] not in ("audio_replace","audio_fusion") or
+                full["train_cache_sha256"]!=train["cache_sha256"] or
+                sha256(root/"train.npz")!=train["cache_sha256"]):
+            raise ValueError("freeze full TRAIN before extracting official TEST")
+        for arm, row in full["checkpoints"].items():
+            if sha256(args.full_manifest.parent/arm/"selected.pt")!=row["sha256"]:
+                raise ValueError("frozen checkpoint hash mismatch")
+        revision=train["encoder"]["revision"]
+    device=torch.device("cuda" if torch.cuda.is_available() and not args.no_cuda else "cpu")
+    model,processor,meta=encoder(revision,device)
+    if partition=="test" and meta!=train["encoder"]:
+        raise ValueError("TEST encoder differs from TRAIN extraction")
+    if args.smoke:
+        rows=rows[:3]
+    features=[]
+    with torch.inference_mode():
+        for i,(uid,path) in enumerate(rows,1):
+            x=load_wave(path)
+            inputs=processor(x,sampling_rate=16000,return_tensors="pt")
+            h=model(inputs.input_values.to(device)).last_hidden_state[0].float()
+            f=torch.cat((h.mean(0),h.std(0,unbiased=False))).cpu().numpy()
+            if f.shape!=(DIM,) or not np.isfinite(f).all():
+                raise RuntimeError(f"invalid feature: {uid}")
+            features.append(f)
+            if i%100==0 or i==len(rows):
+                print(f"{partition} WavLM {i}/{len(rows)} {uid}",flush=True)
+    matrix=np.stack(features).astype(np.float32)
+    if args.smoke:
+        print("SMOKE PASS",matrix.shape,meta)
+        return
+    root.mkdir(parents=True,exist_ok=True)
+    with target.open("xb") as f:
+        np.savez(f,ids=np.asarray([uid for uid,_ in rows]),features=matrix)
+    write_json(metadata,{"partition":partition,"utterances":len(rows),"encoder":meta,
+                         "css_sha256":sha256(args.css),"cache_sha256":sha256(target)})
+    print("Saved:",target, matrix.shape)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    m=p.add_mutually_exclusive_group(required=True)
+    m.add_argument("--preflight",action="store_true")
+    m.add_argument("--smoke",action="store_true")
+    m.add_argument("--extract-train",action="store_true")
+    m.add_argument("--extract-test",action="store_true")
+    p.add_argument("--css",type=Path,default=CSS)
+    p.add_argument("--emart",type=Path,default=EMART)
+    p.add_argument("--output-dir",type=Path,default=ROOT)
+    p.add_argument("--revision",default="main")
+    p.add_argument("--no-cuda",action="store_true")
+    p.add_argument("--full-manifest",type=Path,default=ROOT/"seed61078/full/manifest.json")
+    args=p.parse_args()
+    if args.preflight:
+        rows=aligned_rows(args.css,args.emart,"train")
+        print(f"TRAIN aligned IDs/labels/audio: {len(rows)}; example: {rows[0]}")
+        print("No encoder loaded; no official TEST extraction.")
+    else:
+        extract(args,"test" if args.extract_test else "train")
+
+
+if __name__=="__main__":
+    main()
