@@ -17,6 +17,7 @@ from research.css_adaptive_history_margin import AdaptiveHistoryHook, ARMS as AD
 from research.css_wavlm_audio import load_cache, fit_stats, apply_audio, make_audio_model, AUDIO_DIMS
 from research.css_text_concat import TEXT_ARMS, TEXT_FIELDS, TEXT_DIM, apply_text_concat, make_text_model
 from research.css_reply_transition_margin import ReplyMarginHook, ARMS as REPLY_ARMS
+from research.css_primary_objective import ARMS as PRIMARY_ARMS, MIX, primary_training, mean_stats
 import platform
 import sklearn
 from sklearn.metrics import confusion_matrix
@@ -24,7 +25,7 @@ from research.v11_test_protocol import test_metrics
 
 SEED=61078
 EPOCHS=200
-MODELS=("original","hard_margin","history_margin","audio_replace","audio_fusion")+ADAPTIVE_ARMS+TEXT_ARMS+REPLY_ARMS
+MODELS=("original","hard_margin","history_margin","audio_replace","audio_fusion")+ADAPTIVE_ARMS+TEXT_ARMS+REPLY_ARMS+PRIMARY_ARMS
 MARGIN_ARMS=("hard_margin","history_margin")
 AUDIO_ARMS=("audio_replace","audio_fusion")
 REFERENCE=75.28
@@ -117,6 +118,9 @@ def audio_data(args,arm,train_ds,test_ds=None):
 
 
 def method_config(arm):
+    if arm in PRIMARY_ARMS:
+        return {"training_objective":arm,"primary_mix":MIX if arm=="pgm_fused_priority" else 1.0,
+                "base_pgm_weights":"original", "evaluation_pgm":"original"}
     if arm in REPLY_ARMS:
         return {"margin":MARGIN,"loss_weight":WEIGHT,
                 "anchors":"true_same_speaker_transition",
@@ -277,10 +281,12 @@ def run(args):
               TransitionMarginHook(model,"history_margin") if arm=="text_concat_history" else
               TransitionMarginHook(model,arm) if arm in MARGIN_ARMS else None)
         try:
-            tr_loss,tr_acc,_,_,_,tr_f1=trainer.train_or_eval_model(
-                model,loss_fn,kl_fn,train_loader,epoch,
-                optimizer=optimizer,train=True,supervised_auxiliary_loss_fn=hook
-            )
+            with primary_training(trainer,arm) as primary_stats:
+                tr_loss,tr_acc,_,_,_,tr_f1=trainer.train_or_eval_model(
+                    model,loss_fn,kl_fn,train_loader,epoch,
+                    optimizer=optimizer,train=True,supervised_auxiliary_loss_fn=hook
+                )
+            primary_stats=mean_stats(primary_stats)
             if hook is not None and not hook.batches:
                 raise RuntimeError("margin hook was not used")
         finally:
@@ -339,6 +345,8 @@ def run(args):
                     best_test_wf1=best_f1,best_epoch=best_epoch,
                     margin_loss=None if hook is None else hook.loss_sum/hook.batches,
                     margin_stats=None if hook is None else hook.stats)
+        if arm in PRIMARY_ARMS:
+            latest["primary_objective_stats"]=primary_stats
         history.append(latest)
         print(f"UNIFIED author mode={arm:<8} epoch={epoch+1:03d} "
               f"train_F1={tr_f1:.2f} TEST_F1={test_f1:.2f} "
