@@ -14,6 +14,14 @@ from pathlib import Path
 import numpy as np
 
 MODEL_ID="microsoft/wavlm-base-plus"
+# Verified official revision and processor configuration:
+# https://huggingface.co/microsoft/wavlm-base-plus/blob/4c66d4806a428f2e922ccfa1a962776e232d487b/preprocessor_config.json
+PINNED_REVISION="4c66d4806a428f2e922ccfa1a962776e232d487b"
+OFFICIAL_PROCESSOR={
+    "do_normalize":False,"feature_extractor_type":"Wav2Vec2FeatureExtractor",
+    "feature_size":1,"padding_side":"right","padding_value":0.0,
+    "return_attention_mask":True,"sampling_rate":16000,
+}
 DIM=1536
 ROOT=Path("results/css_wavlm_audio")
 CSS=Path("data/iemocap_multimodal_features.pkl")
@@ -101,25 +109,73 @@ def load_wave(path):
     return x
 
 
+def processor_config(snapshot):
+    """Use exact official settings for the verified revision even if cache is partial.
+
+    If a processor file exists at the pinned revision, validate its contents.
+    Other revisions must supply their own actual configuration; no guessed fallback.
+    Hash canonical JSON rather than source whitespace so TRAIN/TEST agree.
+    """
+    path=snapshot/"preprocessor_config.json"
+    if snapshot.name==PINNED_REVISION:
+        cfg=dict(OFFICIAL_PROCESSOR)
+        if path.is_file() and read_json(path)!=cfg:
+            raise ValueError("cached processor differs from verified official revision")
+    else:
+        if not path.is_file():
+            raise FileNotFoundError(f"processor config required for revision {snapshot.name}: {path}")
+        cfg=read_json(path)
+    digest=hashlib.sha256(json.dumps(cfg,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+    return cfg,digest
+
+
 def encoder(revision,device):
     import torch
     import transformers
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import hf_hub_download,snapshot_download
     from transformers import Wav2Vec2FeatureExtractor,WavLMModel
-    snap=Path(snapshot_download(repo_id=MODEL_ID,revision=revision,
-                allow_patterns=["config.json","preprocessor_config.json","pytorch_model.bin"]))
-    extractor=Wav2Vec2FeatureExtractor.from_pretrained(str(snap),local_files_only=True)
+    # Try exact cached files first, then download any missing required file
+    # individually. A partial snapshot is not evidence of complete weights.
+    if revision==PINNED_REVISION:
+        def required_file(name):
+            try:
+                return Path(hf_hub_download(repo_id=MODEL_ID,filename=name,
+                            revision=revision,local_files_only=True))
+            except Exception:
+                return Path(hf_hub_download(repo_id=MODEL_ID,filename=name,
+                            revision=revision))
+        config=required_file("config.json")
+        weights=required_file("pytorch_model.bin")
+        snap=config.parent
+        if weights.parent!=snap or snap.name!=revision:
+            raise RuntimeError("model files do not belong to the same pinned snapshot")
+    else:
+        snap=Path(snapshot_download(repo_id=MODEL_ID,revision=revision,
+                    allow_patterns=["config.json","preprocessor_config.json","pytorch_model.bin"]))
+        for name in ("config.json","pytorch_model.bin","preprocessor_config.json"):
+            if name=="preprocessor_config.json" and snap.name==PINNED_REVISION:
+                continue
+            if not (snap/name).is_file():
+                hf_hub_download(repo_id=MODEL_ID,filename=name,revision=snap.name)
+    for name in ("config.json","pytorch_model.bin"):
+        if not (snap/name).is_file():
+            raise FileNotFoundError(f"incomplete WavLM snapshot: {snap/name}")
+    cfg,digest=processor_config(snap)
+    extractor=Wav2Vec2FeatureExtractor(**{
+        k:v for k,v in cfg.items() if k!="feature_extractor_type"
+    })
+    print(f"WavLM snapshot={snap.name}; processor config verified; "
+          f"cached config file={(snap/'preprocessor_config.json').is_file()}",flush=True)
     model=WavLMModel.from_pretrained(str(snap),local_files_only=True).to(device).eval()
     if model.config.hidden_size!=768:
         raise ValueError("unexpected hidden size")
     model.requires_grad_(False)
     meta={"model_id":MODEL_ID,"revision":snap.name,"weights_sha256":sha256(snap/"pytorch_model.bin"),
           "config_sha256":sha256(snap/"config.json"),
-          "processor_sha256":sha256(snap/"preprocessor_config.json"),
+          "processor_sha256":digest,"processor_hash_format":"canonical_json",
           "torch":str(torch.__version__),"transformers":transformers.__version__,
           "sample_rate":16000,"pool":"last_hidden_mean_std_population","dim":DIM}
     return model,extractor,meta
-
 
 def extract(args,partition):
     import torch
@@ -182,7 +238,7 @@ def main():
     p.add_argument("--css",type=Path,default=CSS)
     p.add_argument("--emart",type=Path,default=EMART)
     p.add_argument("--output-dir",type=Path,default=ROOT)
-    p.add_argument("--revision",default="main")
+    p.add_argument("--revision",default=PINNED_REVISION)
     p.add_argument("--no-cuda",action="store_true")
     p.add_argument("--full-manifest",type=Path,default=ROOT/"seed61078/full/manifest.json")
     args=p.parse_args()
