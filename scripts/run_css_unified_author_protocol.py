@@ -15,6 +15,7 @@ from scripts.run_v12_author_protocol import create_model
 from research.css_history_margin import TransitionMarginHook, MARGIN, WEIGHT
 from research.css_adaptive_history_margin import AdaptiveHistoryHook, ARMS as ADAPTIVE_ARMS, FLOOR
 from research.css_wavlm_audio import load_cache, fit_stats, apply_audio, make_audio_model, AUDIO_DIMS
+from research.css_text_concat import TEXT_ARMS, TEXT_FIELDS, TEXT_DIM, apply_text_concat, make_text_model
 import platform
 import sklearn
 from sklearn.metrics import confusion_matrix
@@ -22,7 +23,7 @@ from research.v11_test_protocol import test_metrics
 
 SEED=61078
 EPOCHS=200
-MODELS=("original","hard_margin","history_margin","audio_replace","audio_fusion")+ADAPTIVE_ARMS
+MODELS=("original","hard_margin","history_margin","audio_replace","audio_fusion")+ADAPTIVE_ARMS+TEXT_ARMS
 MARGIN_ARMS=("hard_margin","history_margin")
 AUDIO_ARMS=("audio_replace","audio_fusion")
 REFERENCE=75.28
@@ -65,6 +66,8 @@ def checksum(path):
 
 
 def arm_model(arm):
+    if arm in TEXT_ARMS:
+        return make_text_model()
     if arm in AUDIO_ARMS:
         return make_audio_model(arm)
     return create_model("original")
@@ -113,6 +116,17 @@ def audio_data(args,arm,train_ds,test_ds=None):
 
 
 def method_config(arm):
+    if arm in TEXT_ARMS:
+        p={"text_fields":list(TEXT_FIELDS),"text_dim":TEXT_DIM,
+           "text_projection":"copy_original_block_zero_extra_blocks",
+           "normalization":"original_raw_feature_scale",
+           "history_margin":arm=="text_concat_history"}
+        if arm=="text_concat_history":
+            p["margin"]=MARGIN
+            p["loss_weight"]=WEIGHT
+            p["anchors"]="true_same_speaker_transition"
+            p["rival"]="previous_own_label"
+        return p
     if arm in ADAPTIVE_ARMS:
         return {"margin":MARGIN,"loss_weight":WEIGHT,
                 "anchors":"true_same_speaker_transition",
@@ -225,6 +239,8 @@ def run(args):
         )
         test_loader=None
         audio_meta=audio_data(args,arm,train_ds)
+        if arm in TEXT_ARMS:
+            apply_text_concat(train_ds)
         dialogue_order=None
     else:
         # Exact loader and sampler method used in original source,
@@ -237,6 +253,9 @@ def run(args):
         if baseline is not None and baseline["dialogue_order"]!=dialogue_order:
             raise ValueError("dialogue ordering differs from baseline")
         audio_meta=audio_data(args,arm,train_loader.dataset,test_loader.dataset)
+        if arm in TEXT_ARMS:
+            apply_text_concat(train_loader.dataset)
+            apply_text_concat(test_loader.dataset)
 
     output_dir.mkdir(parents=True,exist_ok=False)
     checkpoint_path=output_dir/"best.pt"
@@ -247,6 +266,7 @@ def run(args):
     latest=None
     for epoch in range(1 if args.smoke else EPOCHS):
         hook=(AdaptiveHistoryHook(model,arm) if arm in ADAPTIVE_ARMS else
+              TransitionMarginHook(model,"history_margin") if arm=="text_concat_history" else
               TransitionMarginHook(model,arm) if arm in MARGIN_ARMS else None)
         try:
             tr_loss,tr_acc,_,_,_,tr_f1=trainer.train_or_eval_model(
