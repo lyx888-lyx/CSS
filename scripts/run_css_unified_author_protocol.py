@@ -13,6 +13,7 @@ from dataloader import IEMOCAPDataset
 from model import MaskedKLDivLoss, MaskedNLLLoss
 from scripts.run_v12_author_protocol import create_model
 from research.css_history_margin import TransitionMarginHook, MARGIN, WEIGHT
+from research.css_adaptive_history_margin import AdaptiveHistoryHook, ARMS as ADAPTIVE_ARMS, FLOOR
 from research.css_wavlm_audio import load_cache, fit_stats, apply_audio, make_audio_model, AUDIO_DIMS
 import platform
 import sklearn
@@ -21,7 +22,7 @@ from research.v11_test_protocol import test_metrics
 
 SEED=61078
 EPOCHS=200
-MODELS=("original","hard_margin","history_margin","audio_replace","audio_fusion")
+MODELS=("original","hard_margin","history_margin","audio_replace","audio_fusion")+ADAPTIVE_ARMS
 MARGIN_ARMS=("hard_margin","history_margin")
 AUDIO_ARMS=("audio_replace","audio_fusion")
 REFERENCE=75.28
@@ -112,6 +113,12 @@ def audio_data(args,arm,train_ds,test_ds=None):
 
 
 def method_config(arm):
+    if arm in ADAPTIVE_ARMS:
+        return {"margin":MARGIN,"loss_weight":WEIGHT,
+                "anchors":"true_same_speaker_transition",
+                "rival":"previous_own_label","weight_floor":FLOOR,
+                "rival_ratio":"exp(history_logit-max_wrong_logit)",
+                "weighting":"detached_per_anchor" if arm=="adaptive_history" else "detached_batch_mean"}
     if arm in MARGIN_ARMS:
         return {"margin":MARGIN,"loss_weight":WEIGHT,
                 "anchors":"true_same_speaker_transition",
@@ -239,7 +246,8 @@ def run(args):
     best_epoch=None
     latest=None
     for epoch in range(1 if args.smoke else EPOCHS):
-        hook=TransitionMarginHook(model,arm) if arm in MARGIN_ARMS else None
+        hook=(AdaptiveHistoryHook(model,arm) if arm in ADAPTIVE_ARMS else
+              TransitionMarginHook(model,arm) if arm in MARGIN_ARMS else None)
         try:
             tr_loss,tr_acc,_,_,_,tr_f1=trainer.train_or_eval_model(
                 model,loss_fn,kl_fn,train_loader,epoch,
