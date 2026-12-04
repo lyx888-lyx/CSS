@@ -47,7 +47,30 @@ def write_json(path,data):
         f.write("\n")
 
 
-def aligned_rows(css_path,emart_root,partition):
+def css_test_audio_rows(css_ids,audio_root):
+    """Resolve the exact CSS utterance IDs in official IEMOCAP wav layout.
+
+    EMART can have a different test subset or annotations. Neither its
+    membership nor its labels define the CSS benchmark. Fail on missing WAVs;
+    never substitute, discard or relabel a CSS utterance.
+    """
+    rows=[]
+    for uid in sorted(css_ids):
+        parts=uid.rsplit("_",1)
+        if (len(parts)!=2 or not uid.startswith("Ses05") or
+                not parts[1] or Path(uid).name!=uid or "\\" in uid):
+            raise ValueError(f"invalid CSS test utterance ID: {uid}")
+        dialogue=parts[0]
+        path=(audio_root/"Session5"/"sentences"/"wav"/dialogue/f"{uid}.wav").resolve()
+        if not path.is_file() or path.stem!=uid or path.suffix.lower()!=".wav":
+            raise FileNotFoundError(f"missing exact CSS test audio: {uid}: {path}")
+        rows.append((uid,path))
+    if len({p for _,p in rows})!=len(rows):
+        raise ValueError("duplicate resolved test audio paths")
+    return rows
+
+
+def aligned_rows(css_path,emart_root,partition,iemocap_root=None):
     with css_path.open("rb") as f:
         data=pickle.load(f,encoding="latin1")
     if len(data)!=12:
@@ -69,9 +92,15 @@ def aligned_rows(css_path,emart_root,partition):
             css[uid]=LABELS[int(y)]
     if len(css)!=expected[1]:
         raise ValueError("CSS turn count mismatch")
+    if partition=="test":
+        audio_root=iemocap_root if iemocap_root is not None else emart_root/"dataset"/"IEMOCAP_full_release"
+        rows=css_test_audio_rows(css,audio_root)
+        print(f"TEST: {len(rows)} exact CSS IDs resolved from {audio_root.resolve()}; "
+              "CSS labels and test membership unchanged; EMART test labels not used.",flush=True)
+        return rows
     split=read_json(emart_root/"train_split/train_split_iemocap/iemocap6_fold1.json")
     rows={}
-    for name in (("train","dev") if partition=="train" else ("test",)):
+    for name in ("train","dev"):
         for row in split[name]:
             uid=str(row[0])
             path=(emart_root/"inference"/row[3]).resolve()
@@ -179,7 +208,7 @@ def encoder(revision,device):
 
 def extract(args,partition):
     import torch
-    rows=aligned_rows(args.css,args.emart,partition)
+    rows=aligned_rows(args.css,args.emart,partition,args.iemocap_root)
     root=args.output_dir
     target=root/f"{partition}.npz"
     metadata=root/f"{partition}_manifest.json"
@@ -224,7 +253,9 @@ def extract(args,partition):
     with target.open("xb") as f:
         np.savez(f,ids=np.asarray([uid for uid,_ in rows]),features=matrix)
     write_json(metadata,{"partition":partition,"utterances":len(rows),"encoder":meta,
-                         "css_sha256":sha256(args.css),"cache_sha256":sha256(target)})
+                         "css_sha256":sha256(args.css),"cache_sha256":sha256(target),
+                         "audio_source":"css_exact_utterance_id_official_wav" if partition=="test"
+                         else "css_emart_train_id_label_match"})
     print("Saved:",target, matrix.shape)
 
 
@@ -237,6 +268,8 @@ def main():
     m.add_argument("--extract-test",action="store_true")
     p.add_argument("--css",type=Path,default=CSS)
     p.add_argument("--emart",type=Path,default=EMART)
+    p.add_argument("--iemocap-root",type=Path,default=None,
+                   help="Official WAV root for CSS TEST (default: EMART/dataset/IEMOCAP_full_release)")
     p.add_argument("--output-dir",type=Path,default=ROOT)
     p.add_argument("--revision",default=PINNED_REVISION)
     p.add_argument("--no-cuda",action="store_true")
