@@ -16,9 +16,8 @@ from research.css_history_margin import TransitionMarginHook, MARGIN, WEIGHT
 from research.css_wavlm_audio import load_cache, fit_stats, apply_audio, make_audio_model, AUDIO_DIMS
 import platform
 import sklearn
-import sys
 from sklearn.metrics import confusion_matrix
-from research.v11_test_protocol import test_metrics, paired_changes
+from research.v11_test_protocol import test_metrics
 
 SEED=61078
 EPOCHS=200
@@ -75,12 +74,13 @@ def is_better(f1,acc,best_f1,best_acc):
     return f1>best_f1 or (f1==best_f1 and acc>best_acc)
 
 
-def data_environment():
+def data_environment(args):
     return {
         "css_pickle_sha256":checksum(Path("data/iemocap_multimodal_features.pkl")),
         "python":platform.python_version(),"torch":str(torch.__version__),
         "numpy":np.__version__,"sklearn":sklearn.__version__,
         "cuda_build":torch.version.cuda,
+        "device":torch.cuda.get_device_name(0) if torch.cuda.is_available() and not args.no_cuda else "cpu",
         "python_hash_seed":__import__("os").environ.get("PYTHONHASHSEED"),
         "trainer_sha256":checksum(Path(trainer.__file__)),
         "model_sha256":checksum(Path("model.py")),
@@ -128,6 +128,9 @@ def read_completed(root,arm):
     if (r["arm"]!=arm or r["protocol"]["test_selection"]!="best_test_weighted_f1_every_epoch"
             or r["protocol"]["training_epochs"]!=EPOCHS
             or r["protocol"]["test_used_to_select_checkpoint"] is not True
+            or r["protocol"]["seed"]!=SEED or r["protocol"]["train_sessions"]!=[1,2,3,4]
+            or r["protocol"]["official_test_session"]!=5
+            or r["history_sha256"]!=checksum(out/"history.json")
             or [x["epoch"] for x in h]!=list(range(1,EPOCHS+1))
             or not np.isfinite([[x["test_wf1"],x["test_acc"]] for x in h]).all()):
         raise ValueError(f"incomplete/mismatched benchmark: {arm}")
@@ -167,7 +170,7 @@ def run(args):
     print("Original source: test-selected best epoch, no real validation split.")
     if args.preflight:
         print("ARMS:", MODELS)
-        print("ENVIRONMENT:",json.dumps(data_environment(),indent=2))
+        print("ENVIRONMENT:",json.dumps(data_environment(args),indent=2))
         print("PREFLIGHT ONLY: no TEST loader/inference/scoring.")
         return
     if not args.smoke and not args.acknowledge_test_based_selection:
@@ -182,7 +185,7 @@ def run(args):
         raise FileExistsError(
             f"Will not overwrite {output_dir}. Keep every benchmark run."
         )
-    env=data_environment()
+    env=data_environment(args)
     baseline=None
     if not args.smoke and arm!="original":
         baseline,_=read_completed(args.output_dir,"original")
@@ -352,6 +355,9 @@ def run(args):
             "seed":SEED,
             "training_epochs":EPOCHS,
             "batch_size":32,
+            "optimizer":"Adam","lr":1e-4,"weight_decay":1e-5,
+            "sampler":"original_SubsetRandomSampler_global_rng",
+            "empty_validation_call_every_epoch":True,
             "test_selection":"best_test_weighted_f1_every_epoch",
             "original_author_source":"train_IEMOCAP.py",
             "test_used_to_select_checkpoint":True,
