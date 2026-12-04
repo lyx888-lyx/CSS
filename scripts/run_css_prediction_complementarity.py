@@ -77,7 +77,7 @@ def analyze(y,p0,p1,groups):
                       "history_margin":test_metrics(yt,bt),"ensemble":test_metrics(yt,ct),
                       "history_vs_original":paired_changes(yt,bt,at),
                       "ensemble_vs_original":paired_changes(yt,ct,at),
-                      "oracle_accuracy_upper_bound":float(100*np.mean((yt==at)|(yt==bt)))}
+                      "top1_selector_oracle_accuracy":float(100*np.mean((yt==at)|(yt==bt)))}
     return result,c
 
 
@@ -125,7 +125,7 @@ def main():
     for name,r in result.items():
         print(f"{name:22s} n={r['n']:4d} original={r['original']['weighted_f1']:.4f} "
               f"history={r['history_margin']['weighted_f1']:.4f} ensemble={r['ensemble']['weighted_f1']:.4f} "
-              f"oracle ACC={r['oracle_accuracy_upper_bound']:.4f}")
+              f"top1 oracle ACC={r['top1_selector_oracle_accuracy']:.4f}")
         print(" history fixed/broken:",r["history_vs_original"])
     m=result["all"]["ensemble"]
     print(f"Ensemble ACC={m['accuracy']:.4f} W-F1={m['weighted_f1']:.4f} Macro-F1={m['macro_f1']:.4f} "
