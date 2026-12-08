@@ -72,6 +72,7 @@ def verify_teacher(session, seed, arm, ids=None):
     return p, meta
 
 def import_runtime():
+    require(sha(ROOT / "data/iemocap_multimodal_features.pkl") == "368c20fa87ea49fe9f068a5755085538e4d5d44ef4f1431794975c7ddbcbcbe2", "IEMOCAP data digest mismatch")
     for path, expected in SOURCES.items():
         require(sha(DNR / path) == expected, "Reviewed dependency mismatch: " + str(DNR / path))
     sys.path.insert(0, str(DNR))
@@ -163,10 +164,9 @@ def train(session, sd, arm, ds, idx, targets, output):
     pgm = KD(MaskedNLLLoss(weights),MaskedKLDivLoss())
     shared = shared_params(model)
     require(sum(p.numel() for p in model.parameters())==50452563, "Student parameter count mismatch")
-    meta = {"session":session,"seed":sd,"arm":arm,"train_dialogue_ids":ids,"temperature":T,"lambda":LAMBDA,"epochs":200,"initial_css_state_sha256":initial,"train_class_counts":counts.tolist(),"teacher_hashes":{a:HASHES[session,s,a] for s,a in [(sd,"A"),(sd,"B" if arm=="multi" else "A")]}, "source_sha256":sha(Path(__file__))}
+    meta = {"session":session,"seed":sd,"arm":arm,"train_dialogue_ids":ids,"temperature":T,"lambda":LAMBDA,"epochs":200,"initial_css_state_sha256":initial,"train_class_counts":counts.tolist(), "source_sha256":sha(Path(__file__))}
     # Explicit list because self-control uses two different seeds of the same model.
     meta["teachers"] = [{"seed":sd,"arm":"A","sha256":HASHES[session,sd,"A"]},{"seed":sd if arm=="multi" else next(s for s in SEEDS if s!=sd),"arm":"B" if arm=="multi" else "A","sha256":HASHES[session,sd,"B"] if arm=="multi" else HASHES[session,next(s for s in SEEDS if s!=sd),"A"]}]
-    del meta["teacher_hashes"]
     dump(output/"RUN_METADATA.json",meta)
     start=time.time()
     for ep in range(1,201):
