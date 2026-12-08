@@ -192,6 +192,10 @@ def train(session, sd, arm, ds, idx, targets, output):
             loss,a,parts=pgm(r,y.flatten(),mask,shared)
             require(torch.isfinite(loss).item() and torch.isfinite(a).all().item(), "Nonfinite PGM")
             require(abs(float(a.sum())-1)<1e-5 and float(a.min())>=-1e-6, "Invalid PGM weights")
+            if ep==1 and not yy:
+                g=torch.autograd.grad(pgm.kd,model.css.all_output_layer.weight,retain_graph=True)[0]
+                require(torch.isfinite(g).all().item() and float(g.norm())>0,"KD gradient does not reach classifier")
+                dump(output/"QA.json",{"KD_classifier_gradient_norm":float(g.norm()),"teacher_targets_detached":not q.requires_grad,"initial_hash_matched":True,"first_epoch_rng_matched":True})
             loss.backward()
             for p in model.parameters():
                 if p.grad is not None:
